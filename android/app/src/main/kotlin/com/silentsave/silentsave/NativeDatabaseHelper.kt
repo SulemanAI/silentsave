@@ -31,7 +31,8 @@ class NativeDatabaseHelper private constructor(context: Context) {
     companion object {
         private const val TAG = "NativeDB"
         private const val DB_NAME = "silentsave.db"
-        private const val DB_VERSION = 13 // v13: added isOutgoing to messages for Ghost Reply
+        private const val DB_VERSION = 14 // v14: added avatar_history table for 30-day DP history
+        const val AVATAR_HISTORY_RETENTION_MS = 30L * 24 * 60 * 60 * 1000L
 
         @Volatile
         private var INSTANCE: NativeDatabaseHelper? = null
@@ -55,8 +56,11 @@ class NativeDatabaseHelper private constructor(context: Context) {
     private val mediaMatchLock = Any()
     private val callRecordingLock = Any()
     private val notificationHistoryLock = Any()
+    private val avatarHistoryLock = Any()
     @Volatile
     private var lastHistoryPruneMs: Long = 0L
+    @Volatile
+    private var lastAvatarHistoryPruneMs: Long = 0L
 
     init {
         // Ensure the databases directory exists (handles first-run-before-Flutter scenario)
@@ -260,6 +264,27 @@ class NativeDatabaseHelper private constructor(context: Context) {
             db.execSQL("""
                 CREATE INDEX IF NOT EXISTS idx_notif_history_pkg_ts
                 ON notification_history(package_name, timestamp DESC)
+            """.trimIndent())
+
+            // avatar_history table (v14): rolling 30-day DP change history
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS avatar_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sender TEXT NOT NULL,
+                    app TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    image_hash TEXT NOT NULL,
+                    captured_at INTEGER NOT NULL,
+                    is_group INTEGER NOT NULL DEFAULT 0
+                )
+            """.trimIndent())
+            db.execSQL("""
+                CREATE INDEX IF NOT EXISTS idx_avatar_history_lookup
+                ON avatar_history(sender, app, captured_at DESC)
+            """.trimIndent())
+            db.execSQL("""
+                CREATE INDEX IF NOT EXISTS idx_avatar_history_captured
+                ON avatar_history(captured_at DESC)
             """.trimIndent())
 
             // Ensure all columns exist (handles upgrades from older versions)
@@ -2243,6 +2268,159 @@ class NativeDatabaseHelper private constructor(context: Context) {
 
         if (deleted > 0) {
             Log.i(TAG, "pruneExpiredNotificationHistory: removed $deleted row(s)")
+        }
+        return deleted
+    }
+
+    /**
+     * Returns the SHA-256 hash of the most recent valid avatar snapshot for `(sender, app)`
+     * within the last 30 days, or null if none exists or the file is missing on disk.
+     */
+    fun getLatestAvatarHash(sender: String, app: String): String? {
+        return synchronized(avatarHistoryLock) {
+            try {
+                val cutoff = System.currentTimeMillis() - AVATAR_HISTORY_RETENTION_MS
+                safeDb().query(
+                    "avatar_history",
+                    arrayOf("image_hash", "file_path"),
+                    "sender = ? AND app = ? AND captured_at >= ?",
+                    arrayOf(sender, app, cutoff.toString()),
+                    null, null,
+                    "captured_at DESC",
+                    "1"
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val hash = cursor.getString(0)
+                        val filePath = cursor.getString(1)
+                        if (!filePath.isNullOrBlank() && File(filePath).exists()) {
+                            hash
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "getLatestAvatarHash error: ${e.message}")
+                null
+            }
+        }
+    }
+
+    /**
+     * Records a new DP snapshot in `avatar_history` if its hash differs from the latest
+     * valid snapshot for `(sender, app)` within the last 30 days.
+     */
+    fun recordAvatarSnapshot(
+        sender: String,
+        app: String,
+        filePath: String,
+        imageHash: String,
+        capturedAtMs: Long,
+        isGroup: Boolean
+    ): Long {
+        return synchronized(avatarHistoryLock) {
+            try {
+                val database = safeDb()
+                val cutoff = capturedAtMs - AVATAR_HISTORY_RETENTION_MS
+                val latestHash = database.query(
+                    "avatar_history",
+                    arrayOf("image_hash", "file_path"),
+                    "sender = ? AND app = ? AND captured_at >= ?",
+                    arrayOf(sender, app, cutoff.toString()),
+                    null, null,
+                    "captured_at DESC",
+                    "1"
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val h = cursor.getString(0)
+                        val p = cursor.getString(1)
+                        if (!p.isNullOrBlank() && File(p).exists()) h else null
+                    } else null
+                }
+
+                if (latestHash == imageHash) {
+                    return@synchronized -1L
+                }
+
+                val values = ContentValues().apply {
+                    put("sender", sender)
+                    put("app", app)
+                    put("file_path", filePath)
+                    put("image_hash", imageHash)
+                    put("captured_at", capturedAtMs)
+                    put("is_group", if (isGroup) 1 else 0)
+                }
+                val rowId = database.insert("avatar_history", null, values)
+
+                val now = System.currentTimeMillis()
+                if (now - lastAvatarHistoryPruneMs > 6L * 60 * 60 * 1000L) {
+                    lastAvatarHistoryPruneMs = now
+                    pruneExpiredAvatarHistoryLocked(database, AVATAR_HISTORY_RETENTION_MS)
+                }
+                rowId
+            } catch (e: Exception) {
+                Log.w(TAG, "recordAvatarSnapshot error: ${e.message}")
+                -1L
+            }
+        }
+    }
+
+    /**
+     * Deletes `avatar_history` rows and snapshot files older than [maxAgeMs] (default 30 days).
+     * Never deletes canonical files inside `files/avatars/`.
+     */
+    fun pruneExpiredAvatarHistory(maxAgeMs: Long = AVATAR_HISTORY_RETENTION_MS): Int {
+        return synchronized(avatarHistoryLock) {
+            try {
+                pruneExpiredAvatarHistoryLocked(safeDb(), maxAgeMs)
+            } catch (e: Exception) {
+                Log.w(TAG, "pruneExpiredAvatarHistory error: ${e.message}")
+                0
+            }
+        }
+    }
+
+    private fun pruneExpiredAvatarHistoryLocked(
+        database: SQLiteDatabase,
+        maxAgeMs: Long
+    ): Int {
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        database.query(
+            "avatar_history",
+            arrayOf("file_path"),
+            "captured_at < ?",
+            arrayOf(cutoff.toString()),
+            null, null, null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val path = if (cursor.isNull(0)) null else cursor.getString(0)
+                if (!path.isNullOrBlank()) {
+                    try { File(path).delete() } catch (_: Exception) {}
+                }
+            }
+        }
+
+        val deleted = database.delete(
+            "avatar_history",
+            "captured_at < ?",
+            arrayOf(cutoff.toString())
+        )
+
+        try {
+            val historyDir = File(appContext.filesDir, "avatar_history")
+            if (historyDir.exists() && historyDir.isDirectory) {
+                historyDir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.lastModified() < cutoff) {
+                        try { file.delete() } catch (_: Exception) {}
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (deleted > 0) {
+            Log.i(TAG, "pruneExpiredAvatarHistory: removed $deleted row(s)")
         }
         return deleted
     }

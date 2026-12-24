@@ -115,6 +115,7 @@ class KeepAliveService : Service() {
                     val db = NativeDatabaseHelper.getInstance(applicationContext)
                     db.pruneExpiredMedia()
                     db.pruneExpiredNotificationHistory()
+                    db.pruneExpiredAvatarHistory()
                 } catch (e: Exception) {
                     Log.w(TAG, "Retention sweep failed: ${e.message}")
                 }

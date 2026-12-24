@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import 'package:flutter/foundation.dart';
+import '../models/avatar_history_item.dart';
 import '../models/message_model.dart';
 import '../models/notification_history_item.dart';
 import '../utils/text_sanitizer.dart';
@@ -18,6 +19,7 @@ class DatabaseHelper {
   // from startup + HomeScreen + native service it causes DB lock errors.
   bool _cleanupRunning = false;
   bool _callRecordingsExtraColsChecked = false;
+  static const int avatarHistoryRetentionDays = 30;
   DateTime? _lastCleanupRun;
   static const _cleanupMinInterval = Duration(minutes: 5);
 
@@ -42,7 +44,7 @@ class DatabaseHelper {
 
     final db = await openDatabase(
       path,
-      version: 13, // v13: added isOutgoing to messages for Ghost Reply
+      version: 14, // v14: added avatar_history table for 30-day DP history
       onConfigure: (db) async {
         // Set busy_timeout FIRST so that any concurrent native writes wait up to 15s instead of aborting
         await db.rawQuery('PRAGMA busy_timeout = 15000;');
@@ -65,6 +67,8 @@ class DatabaseHelper {
     // Safety net: ensure notification_history table and v12 columns exist
     await _createNotificationHistoryTable(db);
     await _ensureNotificationHistoryColumns(db);
+    // Safety net: ensure avatar_history table exists (v14)
+    await _createAvatarHistoryTable(db);
     try {
       await _removeDuplicateMessages(db);
     } catch (e) {
@@ -545,6 +549,9 @@ class DatabaseHelper {
         );
       } catch (_) {}
     }
+    if (oldVersion < 14) {
+      await _createAvatarHistoryTable(db);
+    }
   }
 
   Future<void> _createDB(Database db, int version) async {
@@ -596,6 +603,9 @@ class DatabaseHelper {
 
     // notification_history table (v11)
     await _createNotificationHistoryTable(db);
+
+    // avatar_history table (v14)
+    await _createAvatarHistoryTable(db);
   }
 
   /// Creates the media_attachments table.
@@ -3203,6 +3213,153 @@ class DatabaseHelper {
       ''');
     if (rows.isEmpty) return 0;
     return (rows.first['count'] as num? ?? 0).toInt();
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Profile Picture ("DP") History — Rolling 30-Day Retention (v14)
+  // ──────────────────────────────────────────────────────────────────────────
+
+  Future<void> _createAvatarHistoryTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS avatar_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sender TEXT NOT NULL,
+        app TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        image_hash TEXT NOT NULL,
+        captured_at INTEGER NOT NULL,
+        is_group INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_avatar_history_lookup
+      ON avatar_history(sender, app, captured_at DESC)
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_avatar_history_captured
+      ON avatar_history(captured_at DESC)
+    ''');
+  }
+
+  Set<String> _avatarAppVariants(String app) {
+    final lower = app.trim().toLowerCase();
+    final variants = <String>{app.trim()};
+    if (lower.contains('whatsapp')) {
+      variants.addAll(const [
+        'com.whatsapp',
+        'com.whatsapp.w4b',
+        'WhatsApp',
+        'WhatsApp Business',
+      ]);
+    } else if (lower.contains('instagram')) {
+      variants.addAll(const ['com.instagram.android', 'Instagram']);
+    }
+    return variants;
+  }
+
+  /// Inserts a DP history snapshot if its [imageHash] differs from the latest
+  /// stored entry for `(sender, app)` within [maxAgeDays] (default 30 days).
+  Future<int> insertAvatarHistory({
+    required String sender,
+    required String app,
+    required String filePath,
+    required String imageHash,
+    required int capturedAtMs,
+    bool isGroup = false,
+    int maxAgeDays = avatarHistoryRetentionDays,
+  }) async {
+    final db = await database;
+    final cutoffMs = capturedAtMs - (maxAgeDays * 24 * 60 * 60 * 1000);
+    final latest = await db.query(
+      'avatar_history',
+      columns: ['image_hash', 'file_path'],
+      where: 'sender = ? AND app = ? AND captured_at >= ?',
+      whereArgs: [sender, app, cutoffMs],
+      orderBy: 'captured_at DESC',
+      limit: 1,
+    );
+    if (latest.isNotEmpty &&
+        latest.first['image_hash']?.toString() == imageHash) {
+      return -1;
+    }
+    return db.insert('avatar_history', {
+      'sender': sender,
+      'app': app,
+      'file_path': filePath,
+      'image_hash': imageHash,
+      'captured_at': capturedAtMs,
+      'is_group': isGroup ? 1 : 0,
+    });
+  }
+
+  /// Returns archived profile pictures for [sender] strictly within the last
+  /// [maxAgeDays] (default 30 days), ordered newest-first.
+  Future<List<AvatarHistoryItem>> getAvatarHistory(
+    String sender,
+    String app, {
+    int maxAgeDays = avatarHistoryRetentionDays,
+    DateTime? now,
+  }) async {
+    final db = await database;
+    final ref = now ?? DateTime.now();
+    final cutoffMs = ref
+        .subtract(Duration(days: maxAgeDays))
+        .millisecondsSinceEpoch;
+    final variants = _avatarAppVariants(app).toList(growable: false);
+    final placeholders = List.filled(variants.length, '?').join(', ');
+
+    final rows = await db.query(
+      'avatar_history',
+      where: 'sender = ? AND app IN ($placeholders) AND captured_at >= ?',
+      whereArgs: [sender, ...variants, cutoffMs],
+      orderBy: 'captured_at DESC',
+    );
+
+    final items = <AvatarHistoryItem>[];
+    for (final row in rows) {
+      final item = AvatarHistoryItem.fromMap(row);
+      if (item.filePath.isNotEmpty && File(item.filePath).existsSync()) {
+        items.add(item);
+      }
+    }
+    return items;
+  }
+
+  /// Deletes `avatar_history` DB rows and snapshot files older than [maxAgeDays]
+  /// (default 30 days). Never deletes canonical `avatars/` files.
+  Future<int> pruneExpiredAvatarHistory({
+    int maxAgeDays = avatarHistoryRetentionDays,
+    DateTime? now,
+  }) async {
+    final db = await database;
+    final ref = now ?? DateTime.now();
+    final cutoffMs = ref
+        .subtract(Duration(days: maxAgeDays))
+        .millisecondsSinceEpoch;
+
+    final expired = await db.query(
+      'avatar_history',
+      columns: ['file_path'],
+      where: 'captured_at < ?',
+      whereArgs: [cutoffMs],
+    );
+    for (final row in expired) {
+      final path = row['file_path']?.toString();
+      if (path != null && path.isNotEmpty) {
+        try {
+          final file = File(path);
+          if (file.existsSync()) {
+            file.deleteSync();
+          }
+        } catch (_) {}
+      }
+    }
+
+    return db.delete(
+      'avatar_history',
+      where: 'captured_at < ?',
+      whereArgs: [cutoffMs],
+    );
   }
 }
 

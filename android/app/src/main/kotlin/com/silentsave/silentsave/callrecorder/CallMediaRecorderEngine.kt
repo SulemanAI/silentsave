@@ -19,7 +19,6 @@ import android.view.WindowManager
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 
 /**
  * Typed exception carrying a platform-channel [errorCode] from [RecorderErrorCodes].
@@ -34,6 +33,7 @@ class RecorderEngineException(
  * Recorder layer encapsulating:
  *  - **Voice Call mode (`M4A/AAC`):** In-process [AudioRecord] (attributed directly to
  *    [CallRecorderAccessibilityService]'s [Context] via `AudioRecord.Builder.setContext`) +
+ *    real-time [VoiceAgcProcessor] DSP (high-pass filter, adaptive AGC & soft-knee limiter) +
  *    hardware [MediaCodec] (`audio/mp4a-latm` AAC-LC) + [MediaMuxer] (`MPEG_4`), with live
  *    PCM silence detection and automatic source hot-swapping (`VOICE_RECOGNITION` -> `MIC` ->
  *    `UNPROCESSED` -> `CAMCORDER` -> `VOICE_COMMUNICATION`).
@@ -249,6 +249,7 @@ class CallMediaRecorderEngine(
         var muxerStarted = false
 
         val pcmShorts = ShortArray(2048) // ~46.4ms per read at 44.1 kHz
+        val agcProcessor = VoiceAgcProcessor()
         val bufferInfo = MediaCodec.BufferInfo()
         var totalSamplesSubmitted = 0L
         var silentReadStreak = 0
@@ -262,15 +263,8 @@ class CallMediaRecorderEngine(
                 val shortsRead = rec.read(pcmShorts, 0, pcmShorts.size)
 
                 if (shortsRead > 0) {
-                    var readPeak = 0
-                    for (i in 0 until shortsRead) {
-                        val s = pcmShorts[i].toInt()
-                        val absVal = abs(s)
-                        if (absVal > readPeak) readPeak = absVal
-                        // Apply 2.2x gain boost with saturation clamp so speakerphone voice is clear
-                        val boosted = ((s * 22) / 10).coerceIn(-32768, 32767)
-                        pcmShorts[i] = boosted.toShort()
-                    }
+                    // Apply real-time HPF + adaptive AGC + soft-knee limiter; returns pre-DSP peak
+                    val readPeak = agcProcessor.processFrame(pcmShorts, shortsRead)
 
                     if (readPeak > latestPeakAmplitude) {
                         latestPeakAmplitude = readPeak
@@ -281,9 +275,11 @@ class CallMediaRecorderEngine(
 
                     telemetryReadCount++
                     if (telemetryReadCount >= 22) { // ~1.0s
+                        val gainStr = String.format(java.util.Locale.US, "%.2fx", agcProcessor.currentGain)
                         Log.i(
                             TAG,
-                            "Voice PCM telemetry [source=${candidates[currentCandidateIdx].name}]: peak=$telemetryPeak"
+                            "Voice PCM telemetry [source=${candidates[currentCandidateIdx].name}]: " +
+                                "peak=$telemetryPeak, agcGain=$gainStr"
                         )
                         telemetryReadCount = 0
                         telemetryPeak = 0
@@ -308,11 +304,13 @@ class CallMediaRecorderEngine(
                                 currentRecord = replacement
                                 currentCandidateIdx = nextIdx
                                 hotSwapsPerformed++
+                                agcProcessor.reset()
                             } else {
                                 currentRecord = tryOpenAudioRecord(
                                     candidates[currentCandidateIdx],
                                     bufferSizeInBytes
                                 )
+                                agcProcessor.reset()
                             }
                         }
                     } else {

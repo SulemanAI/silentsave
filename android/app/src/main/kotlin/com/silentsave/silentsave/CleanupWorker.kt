@@ -28,6 +28,7 @@ class CleanupWorker(context: Context, params: WorkerParameters) : Worker(context
                 db.pruneOrphanedMedia()
                 db.pruneExpiredMedia()
                 db.pruneExpiredNotificationHistory()
+                db.pruneExpiredAvatarHistory()
             } catch (e: Exception) {
                 android.util.Log.w("CleanupWorker", "Media prune error: ${e.message}")
             }

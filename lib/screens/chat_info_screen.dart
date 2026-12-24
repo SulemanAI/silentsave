@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
+import '../models/avatar_history_item.dart';
 import '../models/message_model.dart';
 import '../services/database_helper.dart';
 import '../widgets/full_screen_media_viewer.dart';
@@ -13,6 +14,7 @@ class ChatInfoScreen extends StatefulWidget {
   final String? avatarPath;
   final bool? isGroupChat;
   final String? initialSenderFilter;
+  final List<AvatarHistoryItem>? avatarHistoryOverride;
 
   const ChatInfoScreen({
     super.key,
@@ -21,6 +23,7 @@ class ChatInfoScreen extends StatefulWidget {
     this.avatarPath,
     this.isGroupChat,
     this.initialSenderFilter,
+    this.avatarHistoryOverride,
   });
 
   @override
@@ -41,6 +44,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
   List<Map<String, dynamic>> _dailyCounts = [];
   List<MessageModel> _mediaMessages = [];
   List<Map<String, dynamic>> _groupMembersWithStats = [];
+  List<AvatarHistoryItem> _avatarHistory = [];
 
   String? _selectedSender;
   String? _avatarsDir;
@@ -135,6 +139,24 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
       widget.sender,
       senderName: senderFilter,
     );
+    List<AvatarHistoryItem> avatarHistory;
+    if (widget.avatarHistoryOverride != null) {
+      final cutoffMs = DateTime.now()
+          .subtract(const Duration(days: AvatarHistoryItem.defaultRetentionDays))
+          .millisecondsSinceEpoch;
+      avatarHistory = widget.avatarHistoryOverride!
+          .where((item) => item.capturedAtMs >= cutoffMs)
+          .toList(growable: false);
+    } else {
+      try {
+        avatarHistory = await DatabaseHelper.instance.getAvatarHistory(
+          senderFilter ?? widget.sender,
+          widget.app,
+        );
+      } catch (_) {
+        avatarHistory = const [];
+      }
+    }
 
     // Compute most used word
     final wordCounts = <String, int>{};
@@ -170,6 +192,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
         _topWordRaw = topWordRaw;
         _dailyCounts = daily;
         _mediaMessages = media;
+        _avatarHistory = avatarHistory;
         _selectedSender = senderFilter;
         _isLoading = false;
         _isSwitchingSender = false;
@@ -619,6 +642,12 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                   if (_isGroup && _selectedSender != null) ...[
                     const SizedBox(height: 14),
                     _buildActiveSenderBanner(),
+                  ],
+
+                  // 30-Day Profile Picture History
+                  if (_resolvedAvatarHistory().isNotEmpty) ...[
+                    const SizedBox(height: 22),
+                    _buildAvatarHistorySection(),
                   ],
 
                   const SizedBox(height: 24),
@@ -1246,6 +1275,207 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  List<AvatarHistoryItem> _resolvedAvatarHistory() {
+    if (_avatarHistory.isNotEmpty) return _avatarHistory;
+    if (_selectedSender != null) return const [];
+    final currentPath = widget.avatarPath;
+    if (currentPath == null || currentPath.isEmpty) return const [];
+    final file = File(currentPath);
+    if (!file.existsSync()) return const [];
+    try {
+      final mod = file.lastModifiedSync();
+      final cutoff = DateTime.now().subtract(
+        const Duration(days: AvatarHistoryItem.defaultRetentionDays),
+      );
+      if (mod.isBefore(cutoff)) return const [];
+      return [
+        AvatarHistoryItem(
+          id: 0,
+          sender: widget.sender,
+          app: widget.app,
+          filePath: currentPath,
+          imageHash: 'current',
+          capturedAtMs: mod.millisecondsSinceEpoch,
+          isGroup: _isGroup,
+        ),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Widget _buildAvatarHistorySection() {
+    final items = _resolvedAvatarHistory();
+    if (items.isEmpty) return const SizedBox.shrink();
+
+    final isSingleCurrent = items.length == 1 && items.first.id == 0;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.grey.shade900.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.grey.shade800),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: const [
+                  Icon(
+                    Icons.history_rounded,
+                    color: Colors.deepPurpleAccent,
+                    size: 18,
+                  ),
+                  SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      'Profile Picture History',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: Colors.deepPurple.shade900.withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: Colors.deepPurpleAccent.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Text(
+                  'Last 30 days • ${items.length}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white70,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (isSingleCurrent) ...[
+            const SizedBox(height: 4),
+            Text(
+              'DP changes are archived here for 30 days.',
+              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade400),
+            ),
+          ],
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 124,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: items.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              itemBuilder: (context, index) {
+                final item = items[index];
+                final isCurrent = index == 0;
+                final heroTag =
+                    'dp_history_${widget.sender}_${item.id}_${item.capturedAtMs}';
+                final file = File(item.filePath);
+                final exists = file.existsSync();
+                final daysLeft = item.daysLeft();
+
+                return GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: exists
+                      ? () => _openAvatarViewer(item.filePath, heroTag)
+                      : null,
+                  child: SizedBox(
+                    width: 78,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 64,
+                          height: 64,
+                          padding: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: isCurrent
+                                  ? Colors.deepPurpleAccent
+                                  : Colors.grey.shade700,
+                              width: isCurrent ? 2 : 1,
+                            ),
+                          ),
+                          child: ClipOval(
+                            child: Hero(
+                              tag: heroTag,
+                              child: exists
+                                  ? Image.file(
+                                      file,
+                                      fit: BoxFit.cover,
+                                      cacheWidth: 200,
+                                      errorBuilder: (_, __, ___) => Container(
+                                        color: Colors.grey.shade800,
+                                        child: const Icon(
+                                          Icons.person,
+                                          color: Colors.white54,
+                                        ),
+                                      ),
+                                    )
+                                  : Container(
+                                      color: Colors.grey.shade800,
+                                      child: const Icon(
+                                        Icons.person,
+                                        color: Colors.white54,
+                                      ),
+                                    ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          isCurrent ? 'Current' : item.formatDateLabel(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: isCurrent
+                                ? FontWeight.bold
+                                : FontWeight.w500,
+                            color: isCurrent
+                                ? Colors.deepPurpleAccent
+                                : Colors.white,
+                          ),
+                        ),
+                        Text(
+                          '${daysLeft}d left',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: Colors.grey.shade400,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
     );
   }
 

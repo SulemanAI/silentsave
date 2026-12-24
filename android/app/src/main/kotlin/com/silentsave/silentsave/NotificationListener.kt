@@ -260,6 +260,15 @@ class NotificationListener : NotificationListenerService() {
             return dir
         }
 
+        fun getAvatarHistoryDir(context: Context): File {
+            val dir = File(context.filesDir, "avatar_history")
+            if (!dir.exists()) dir.mkdirs()
+            return dir
+        }
+
+        private const val AVATAR_CHECK_COOLDOWN_MS = 5L * 60 * 1000L
+        private val lastAvatarCheckMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
         fun getMediaDir(context: Context): File {
             val dir = File(context.filesDir, "media")
             if (!dir.exists()) dir.mkdirs()
@@ -1487,6 +1496,84 @@ class NotificationListener : NotificationListenerService() {
      * For PERSONAL chats: saves the sender DP (from messaging style person, then large icon).
      * Returns the file path or null if no avatar could be extracted.
      */
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append(String.format("%02x", b))
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Compresses [bitmap] to PNG, updates [canonicalFile] if missing or changed,
+     * and archives a timestamped snapshot in `avatar_history/` + SQLite whenever
+     * the SHA-256 hash differs from the most recent valid 30-day entry.
+     */
+    private fun saveAvatarWithHistory(
+        bitmap: Bitmap,
+        senderKey: String,
+        packageName: String,
+        isGroup: Boolean,
+        canonicalFile: File,
+        snapshotPrefix: String
+    ): String? {
+        return try {
+            val baos = java.io.ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 90, baos)
+            val pngBytes = baos.toByteArray()
+            if (pngBytes.isEmpty()) return null
+
+            val imageHash = sha256Hex(pngBytes)
+            val latestHash = nativeDb?.getLatestAvatarHash(senderKey, packageName)
+            val hasChanged = latestHash != imageHash
+
+            if (!canonicalFile.exists() || hasChanged) {
+                FileOutputStream(canonicalFile).use { fos ->
+                    fos.write(pngBytes)
+                    fos.flush()
+                }
+            }
+
+            if (hasChanged) {
+                val nowMs = System.currentTimeMillis()
+                val historyDir = getAvatarHistoryDir(applicationContext)
+                val snapshotFile = File(historyDir, "${snapshotPrefix}_${nowMs}.png")
+                FileOutputStream(snapshotFile).use { fos ->
+                    fos.write(pngBytes)
+                    fos.flush()
+                }
+                nativeDb?.recordAvatarSnapshot(
+                    sender = senderKey,
+                    app = packageName,
+                    filePath = snapshotFile.absolutePath,
+                    imageHash = imageHash,
+                    capturedAtMs = nowMs,
+                    isGroup = isGroup
+                )
+                Log.d(TAG, "Avatar history snapshot saved for '$senderKey' (${snapshotFile.name})")
+            }
+
+            canonicalFile.absolutePath
+        } catch (e: Exception) {
+            Log.w(TAG, "saveAvatarWithHistory error for '$senderKey': ${e.message}")
+            null
+        }
+    }
+
+    private fun shouldSkipAvatarCheck(cacheKey: String, canonicalFile: File): Boolean {
+        if (!canonicalFile.exists()) return false
+        val lastCheck = lastAvatarCheckMs[cacheKey] ?: return false
+        return System.currentTimeMillis() - lastCheck < AVATAR_CHECK_COOLDOWN_MS
+    }
+
+    private fun markAvatarChecked(cacheKey: String) {
+        if (lastAvatarCheckMs.size > 500) {
+            lastAvatarCheckMs.clear()
+        }
+        lastAvatarCheckMs[cacheKey] = System.currentTimeMillis()
+    }
+
     private fun extractAndSaveAvatar(
         notification: Notification, extras: Bundle, 
         title: String, packageName: String,
@@ -1502,10 +1589,9 @@ class NotificationListener : NotificationListenerService() {
             val fileName = "${appPrefix}_${safeTitle}.png"
             val avatarsDir = getAvatarsDir(applicationContext)
             val avatarFile = File(avatarsDir, fileName)
-            
-            // If avatar already saved and recent (< 24h), reuse it
-            if (avatarFile.exists() && 
-                System.currentTimeMillis() - avatarFile.lastModified() < 24 * 60 * 60 * 1000) {
+            val cacheKey = "chat|$packageName|$title"
+
+            if (shouldSkipAvatarCheck(cacheKey, avatarFile)) {
                 return avatarFile.absolutePath
             }
 
@@ -1578,15 +1664,21 @@ class NotificationListener : NotificationListenerService() {
                 }
             }
 
-            // Save bitmap to file
+            // Save bitmap to file + archive DP change snapshot
             if (bitmap != null && bitmap.width > 1 && bitmap.height > 1) {
-                FileOutputStream(avatarFile).use { fos ->
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 90, fos)
-                    fos.flush()
-                }
+                val savedPath = saveAvatarWithHistory(
+                    bitmap = bitmap,
+                    senderKey = title,
+                    packageName = packageName,
+                    isGroup = isGroupChat,
+                    canonicalFile = avatarFile,
+                    snapshotPrefix = "${appPrefix}_${safeTitle}"
+                )
                 try { if (!bitmap.isRecycled) bitmap.recycle() } catch (_: Exception) {}
-                Log.d(TAG, "Avatar saved: $fileName (group=$isGroupChat)")
-                return avatarFile.absolutePath
+                if (savedPath != null) {
+                    markAvatarChecked(cacheKey)
+                    return savedPath
+                }
             } else if (bitmap != null) {
                 try { if (!bitmap.isRecycled) bitmap.recycle() } catch (_: Exception) {}
             }
@@ -1626,21 +1718,26 @@ class NotificationListener : NotificationListenerService() {
             val fileName = "${appPrefix}_sender_${safeName}.png"
             val avatarsDir = getAvatarsDir(applicationContext)
             val avatarFile = File(avatarsDir, fileName)
-            
-            // Cache: skip if saved recently (< 24h)
-            if (avatarFile.exists() && 
-                System.currentTimeMillis() - avatarFile.lastModified() < 24 * 60 * 60 * 1000) {
+            val cacheKey = "sender|$packageName|$senderName"
+
+            if (shouldSkipAvatarCheck(cacheKey, avatarFile)) {
                 try { if (!bitmap.isRecycled) bitmap.recycle() } catch (_: Exception) {}
                 return avatarFile.absolutePath
             }
-            
-            FileOutputStream(avatarFile).use { fos ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 90, fos)
-                fos.flush()
-            }
+
+            val savedPath = saveAvatarWithHistory(
+                bitmap = bitmap,
+                senderKey = senderName,
+                packageName = packageName,
+                isGroup = false,
+                canonicalFile = avatarFile,
+                snapshotPrefix = "${appPrefix}_sender_${safeName}"
+            )
             try { if (!bitmap.isRecycled) bitmap.recycle() } catch (_: Exception) {}
-            Log.d(TAG, "Sender avatar saved: $fileName")
-            return avatarFile.absolutePath
+            if (savedPath != null) {
+                markAvatarChecked(cacheKey)
+                return savedPath
+            }
         } catch (e: Exception) {
             Log.d(TAG, "Error saving sender avatar: ${e.message}")
         }
